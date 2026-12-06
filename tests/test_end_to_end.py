@@ -42,32 +42,125 @@ class TestEndToEndWeldingQuery(unittest.TestCase):
         rec_codes = [item["code"] for item in res["final_recommendations"]]
         self.assertNotIn("E4303", rec_codes)
 
-    def test_canary_publish_propagates_across_three_modules_in_engine(self) -> None:
-        """Canary publish propagates config_hash and tightens -40C gate across M3/M4/M7."""
+    def test_canary_publish_serves_both_versions_and_routes_by_split_group(self) -> None:
+        """Canary publish keeps baseline serving while canary traffic uses tightened gates."""
         engine = WeldingQueryEngine(db_path=self.db_path)
         base_hash = engine.rollout.active_state.config_hash
 
         # Warm ledger summary cache and alias graph cache on baseline
-        before = engine.process_query("极地7018 507焊条", base_metal="Q355NE", service_temp_c=-40)
+        before = engine.process_query(
+            "极地7018 507焊条", base_metal="Q355NE", service_temp_c=-40, routing_key="welder-baseline"
+        )
         self.assertEqual(before["config_hash"], base_hash)
+        self.assertEqual(before["split_group"], "baseline")
         engine.ledger.get_summary()
         self.assertTrue(engine.ledger.has_cached_summary)
 
-        # Publish arctic canary (revision 1 -> 2)
+        # Publish arctic canary (revision 1 -> 2); module defaults stay on baseline.
         pub = engine.rollout.publish_canary(expected_revision=1, canary_percent=25)
         canary_hash = pub.state.config_hash
         self.assertNotEqual(canary_hash, base_hash)
-        self.assertEqual(engine.alias_graph.active_config_hash, canary_hash)
-        self.assertEqual(engine.toughness_gate.active_config_hash, canary_hash)
-        self.assertEqual(engine.ledger.active_config_hash, canary_hash)
+        self.assertIn(canary_hash, engine.alias_graph.registered_versions())
+        self.assertIn(canary_hash, engine.toughness_gate.registered_versions())
+        self.assertEqual(engine.alias_graph.active_config_hash, base_hash)
+        self.assertEqual(engine.toughness_gate.active_config_hash, base_hash)
         self.assertFalse(engine.ledger.has_cached_summary)
 
-        after = engine.process_query("极地7018 507焊条", base_metal="Q355NE", service_temp_c=-40)
+        # Force this query into the canary split group at 100% canary.
+        engine.rollout.publish_canary(expected_revision=2, canary_percent=100)
+        after = engine.process_query(
+            "极地7018 507焊条", base_metal="Q355NE", service_temp_c=-40, routing_key="welder-canary"
+        )
+        self.assertEqual(after["split_group"], "canary")
         self.assertEqual(after["config_hash"], canary_hash)
+        self.assertEqual(after["version_tag"], "dict-v2026.12.05-arctic")
         blocked = {t["filler_code"] for t in after["toughness_gate"]["blocked_tickets"]}
         self.assertIn("E5015", blocked)
         rec_codes = [r["code"] for r in after["final_recommendations"]]
         self.assertIn("E7018-1", rec_codes)
+
+        # Audit metrics are separated by version and split group.
+        metrics = engine.rollout.version_group_metrics()
+        groups = {(m.version_tag, m.split_group) for m in metrics}
+        self.assertIn(("dict-v2026.12.01-base", "baseline"), groups)
+        self.assertIn(("dict-v2026.12.05-arctic", "canary"), groups)
+        canary_metric = next(
+            m for m in metrics if m.config_hash == canary_hash and m.split_group == "canary"
+        )
+        self.assertEqual(canary_metric.total_queries, 1)
+        self.assertGreaterEqual(canary_metric.blocked_query_count, 1)
+
+    def test_zero_percent_canary_publish_leaves_all_queries_on_baseline(self) -> None:
+        """Publishing a new dictionary at 0% keeps every query pinned to baseline."""
+        engine = WeldingQueryEngine(db_path=self.db_path)
+        base_hash = engine.rollout.active_state.config_hash
+        pub = engine.rollout.publish_canary(expected_revision=1, canary_percent=0)
+        canary_hash = pub.state.config_hash
+        self.assertNotEqual(canary_hash, base_hash)
+
+        for idx in range(50):
+            res = engine.process_query(
+                "Q355NE用507焊条", service_temp_c=-40, routing_key=f"welder-{idx}"
+            )
+            self.assertEqual(res["split_group"], "baseline")
+            self.assertEqual(res["config_hash"], base_hash)
+
+    def test_same_routing_identity_keeps_version_across_refreshes(self) -> None:
+        """A welder re-issuing the same identity never flips dictionary version mid-session."""
+        engine = WeldingQueryEngine(db_path=self.db_path)
+        engine.rollout.publish_canary(expected_revision=1, canary_percent=40)
+        first = engine.process_query(
+            "极地7018焊条", service_temp_c=-40, routing_key="welder-工号-0091"
+        )
+        expected_group = first["split_group"]
+        expected_hash = first["config_hash"]
+        for _ in range(15):
+            again = engine.process_query(
+                "极地7018焊条", service_temp_c=-40, routing_key="welder-工号-0091"
+            )
+            self.assertEqual(again["split_group"], expected_group)
+            self.assertEqual(again["config_hash"], expected_hash)
+
+    def test_canary_ratio_breach_trips_breaker_and_switches_traffic_to_baseline(self) -> None:
+        """When canary ratios exceed limits, later queries switch back to baseline in one step."""
+        engine = WeldingQueryEngine(db_path=self.db_path)
+        base_hash = engine.rollout.active_state.config_hash
+        engine.rollout.publish_canary(expected_revision=1, canary_percent=100)
+        canary_hash = engine.rollout.active_state.config_hash
+        min_samples = int(engine.rollout.circuit_breaker_config["min_canary_samples"])
+
+        # Q355NE at -40C under the stricter arctic policy produces block tickets repeatedly.
+        # Breaker cannot trip until min_canary_samples are recorded; it trips on that query.
+        breaker = None
+        for idx in range(min_samples):
+            res = engine.process_query(
+                "Q355NE低温用422和507焊条",
+                base_metal="Q355NE",
+                service_temp_c=-40,
+                routing_key=f"canary-welder-{idx}",
+            )
+            self.assertEqual(res["config_hash"], canary_hash)
+            self.assertEqual(res["split_group"], "canary")
+            breaker = res["circuit_breaker"]
+
+        self.assertIsNotNone(breaker)
+        self.assertTrue(breaker["tripped"])
+        self.assertEqual(engine.rollout.active_state.status, "CIRCUIT_BROKEN_BASELINE")
+        self.assertEqual(engine.rollout.active_state.canary_percent, 0)
+        canary_metric = breaker["canary_metrics"]
+        self.assertEqual(canary_metric["total_queries"], min_samples)
+        self.assertGreater(canary_metric["block_rate"], breaker["thresholds"]["max_block_rate"])
+
+        # All subsequent queries go to baseline even with canary identities/hash still registered.
+        follow_up = engine.process_query(
+            "Q355NE低温用422和507焊条",
+            base_metal="Q355NE",
+            service_temp_c=-40,
+            routing_key="canary-welder-0",
+        )
+        self.assertEqual(follow_up["split_group"], "baseline")
+        self.assertEqual(follow_up["config_hash"], base_hash)
+        self.assertIn(canary_hash, engine.alias_graph.registered_versions())
 
     def test_cli_demo_function_and_subprocess(self) -> None:
         """CLI demo executes welder_queries.json and emits valid JSON via module invocation."""

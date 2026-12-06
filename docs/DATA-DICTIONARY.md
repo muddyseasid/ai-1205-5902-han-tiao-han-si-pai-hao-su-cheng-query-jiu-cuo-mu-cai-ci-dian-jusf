@@ -46,11 +46,34 @@
 | `free_energy` | `float` | Helmholtz 自由能 $E(x; T) = -T \cdot \text{LogSumExp}(\text{logits}/T)$ |
 | `max_decimal_error` | `float` | float64 Softmax 与 64 位 `Decimal` 参考值最大绝对误差（须 `< 1e-6`） |
 
+### 1.6 双版本灰度数据结构 (M6)
+| 结构 | 字段 | 类型 | 说明 |
+| --- | --- | --- | --- |
+| `VersionProfile` | `version_tag` / `config_hash` / `canary_percent` / `status` / `policy_payload` | - | 一个同时在线服务的词典版本；基线与灰度各持有一份，互不替换 |
+| `RolloutState` | `baseline` / `canary` | `VersionProfile` | 当前并存的基线与灰度版本；`canary` 为空表示无灰度 |
+| `RolloutState` | `canary_percent` | `int` | 仅决定路由分桶边界，不参与 `config_hash` 计算，调比例不改词典指纹 |
+| `RolloutState` | `routing_salt` / `circuit_breaker_config` | `str` / `dict` | 稳定分桶盐值与熔断阈值（`max_block_rate`、`max_no_available_rate`、`min_canary_samples`） |
+| `SplitRoutingDecision` | `routing_key` / `bucket` / `bucket_space` / `split_group` | - | 单条查询的稳定分流结果，`split_group` 取 `baseline` 或 `canary` |
+| `SplitRoutingDecision` | `version_tag` / `config_hash` | `str` | 该查询被绑定的唯一词典版本，改写/门禁/审计全程一致 |
+| `VersionGroupMetrics` | `total_queries` / `blocked_query_count` / `no_available_count` | `int` | 按「词典版本 × 分流组」聚合的样本量、阻断查询数、查无可用焊材数 |
+| `VersionGroupMetrics` | `block_rate` / `no_available_rate` | `float` | 阻断率与查无可用焊材比例，熔断判定仅作用于灰度组 |
+
+> `config_hash` 仅覆盖词典内容（别名、阈值、门禁余量等），排除 `canary_percent` 这类纯路由字段，因此同一词典在 25% 与 100% 放量下指纹不变。
+
 ## 2. SQLite WAL 持久化表 (`welding_query.db`)
 
 | 表名 | 主键 | 用途 |
 | --- | --- | --- |
-| `dict_active_state` | `slot_key` | 记录当前生效词典 `revision`、`version_tag`、`config_hash` 与 `canary_percent` |
+| `dict_active_state` | `slot_key` | 当前生效 `revision`、顶层灰度摘要，以及并存的 `baseline_json` / `canary_json` 双版本、`routing_salt`、`circuit_breaker_json` |
 | `dict_rollout_revisions` | `revision` | 灰度发布、回退与熔断不可变版本审计链（含 `parent_revision`） |
 | `cache_invalidation_events` | `event_id` | 记录每次变更向 `filler_alias_graph`、`toughness_floor_gate`、`weld_audit_ledger` 的失效广播 |
-| `audit_ledger_entries` | `trace_id` | 每次查询改写的全链路决策流水与阻断计数 |
+| `audit_ledger_entries` | `trace_id` | 每次查询改写的全链路决策流水、阻断计数，并带 `split_group`、`routing_key`、`no_available_filler` 分流列 |
+
+### 2.1 `audit_ledger_entries` 分流列
+| 列 | 类型 | 说明 |
+| --- | --- | --- |
+| `split_group` | `TEXT` | 查询命中的分流组（`baseline` / `canary`），与当次词典 `config_hash` 对应 |
+| `routing_key` | `TEXT` | 稳定分流身份（焊工/设备/会话，缺省回退查询文本或 trace），刷新不换版 |
+| `no_available_filler` | `INTEGER` | 该查询最终是否零可用焊材推荐（OOD 或全部被门禁拦截） |
+
+旧库通过 `PRAGMA table_info` 检测后 `ALTER TABLE ADD COLUMN` 自动补列，历史行分流列取默认值（`baseline` / 空 key / `0`）。

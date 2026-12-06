@@ -10,7 +10,7 @@ from typing import Any
 
 from welding_rod_query.core import WeldSqliteStore, write_json_atomic
 
-from .contracts import AuditLedgerEntry, LedgerSummarySnapshot
+from .contracts import AuditLedgerEntry, LedgerSummarySnapshot, VersionGroupMetrics
 
 
 def generate_trace_id() -> str:
@@ -26,10 +26,11 @@ def insert_ledger_entry(store: WeldSqliteStore, entry: AuditLedgerEntry) -> None
             """
             INSERT OR REPLACE INTO audit_ledger_entries (
                 trace_id, raw_query, canonical_grade, service_temp_c,
-                config_hash, version_tag, selected_codes_json,
+                config_hash, version_tag, split_group, routing_key,
+                no_available_filler, selected_codes_json,
                 blocked_tickets_count, ood_rejected, free_energy,
                 payload_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 entry.trace_id,
@@ -38,6 +39,9 @@ def insert_ledger_entry(store: WeldSqliteStore, entry: AuditLedgerEntry) -> None
                 entry.service_temp_c,
                 entry.config_hash,
                 entry.version_tag,
+                entry.split_group,
+                entry.routing_key,
+                1 if entry.no_available_filler else 0,
                 json.dumps(list(entry.selected_codes), ensure_ascii=False),
                 entry.blocked_tickets_count,
                 1 if entry.ood_rejected else 0,
@@ -55,7 +59,8 @@ def query_ledger_rows(store: WeldSqliteStore, limit: int = 200) -> list[AuditLed
         rows = conn.execute(
             """
             SELECT trace_id, raw_query, canonical_grade, service_temp_c,
-                   config_hash, version_tag, selected_codes_json,
+                   config_hash, version_tag, split_group, routing_key,
+                   no_available_filler, selected_codes_json,
                    blocked_tickets_count, ood_rejected, free_energy,
                    payload_json, created_at
             FROM audit_ledger_entries
@@ -79,6 +84,9 @@ def query_ledger_rows(store: WeldSqliteStore, limit: int = 200) -> list[AuditLed
                 service_temp_c=int(row["service_temp_c"]),
                 config_hash=str(row["config_hash"]),
                 version_tag=str(row["version_tag"]),
+                split_group=str(row["split_group"]),
+                routing_key=str(row["routing_key"]),
+                no_available_filler=bool(row["no_available_filler"]),
                 selected_codes=codes,
                 blocked_tickets_count=int(row["blocked_tickets_count"]),
                 downgrade_blocks_count=int(payload.get("downgrade_blocks_count", 0)),
@@ -150,6 +158,52 @@ def build_summary_snapshot(
         cache_hit=False,
         generated_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
     )
+
+
+def build_version_group_metrics(store: WeldSqliteStore) -> list[VersionGroupMetrics]:
+    """Aggregate block and no-available ratios by dictionary version and split group.
+
+    A blocked query is any query that produced at least one toughness block
+    ticket. A no-available-filler query is one that ended with zero usable
+    filler recommendations (flagged at write time by the engine).
+    """
+    conn = store.connect()
+    try:
+        rows = conn.execute(
+            """
+            SELECT
+                version_tag,
+                config_hash,
+                split_group,
+                COUNT(*) AS total_cnt,
+                COALESCE(SUM(CASE WHEN blocked_tickets_count > 0 THEN 1 ELSE 0 END), 0) AS blocked_cnt,
+                COALESCE(SUM(no_available_filler), 0) AS no_available_cnt
+            FROM audit_ledger_entries
+            GROUP BY version_tag, config_hash, split_group
+            ORDER BY version_tag ASC, split_group ASC
+            """
+        ).fetchall()
+    finally:
+        conn.close()
+
+    metrics: list[VersionGroupMetrics] = []
+    for row in rows:
+        total = int(row["total_cnt"])
+        blocked = int(row["blocked_cnt"])
+        no_available = int(row["no_available_cnt"])
+        metrics.append(
+            VersionGroupMetrics(
+                version_tag=str(row["version_tag"]),
+                config_hash=str(row["config_hash"]),
+                split_group=str(row["split_group"]),
+                total_queries=total,
+                blocked_query_count=blocked,
+                no_available_count=no_available,
+                block_rate=(blocked / total) if total else 0.0,
+                no_available_rate=(no_available / total) if total else 0.0,
+            )
+        )
+    return metrics
 
 
 def export_ledger_atomic_json(

@@ -32,6 +32,9 @@ ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/v1/welding/query", "summary": "Execute full rewrite, gate, calibration, and ledger trace"},
     {"method": "POST", "path": "/api/v1/welding/canary/publish", "summary": "Publish canary dictionary revision with optimistic lock"},
     {"method": "POST", "path": "/api/v1/welding/canary/revert", "summary": "Revert canary dictionary to baseline under optimistic lock"},
+    {"method": "POST", "path": "/api/v1/welding/canary/break", "summary": "Trip the circuit breaker and switch all traffic back to baseline"},
+    {"method": "GET", "path": "/api/v1/welding/rollout/state", "summary": "Inspect dual-version rollout state and split routing configuration"},
+    {"method": "GET", "path": "/api/v1/welding/rollout/metrics", "summary": "Per version and split-group block/no-available audit ratios"},
     {"method": "GET", "path": "/api/v1/welding/ledger/summary", "summary": "Retrieve cached or aggregated audit ledger summary"},
 )
 
@@ -62,9 +65,25 @@ class WeldingQueryEngine:
         service_temp_c: int | None = None,
         expected_config_hash: str | None = None,
         override_logits: Sequence[float] | None = None,
+        routing_key: str | None = None,
     ) -> dict[str, object]:
-        """Run end-to-end M1->M2->M3->M4->M5->M7 welding rod query pipeline."""
+        """Run end-to-end M1->M2->M3->M4->M5->M7 welding rod query pipeline.
+
+        The split router picks one dictionary version for the whole query; the
+        rewrite, toughness gate, and audit record all bind to that version.
+        """
         with self._lock:
+            routing = self.rollout.route(raw_query=raw_query, routing_key=routing_key)
+            if (
+                expected_config_hash is not None
+                and expected_config_hash != routing.config_hash
+            ):
+                raise ConfigHashMismatchError(
+                    expected_hash=str(expected_config_hash),
+                    actual_hash=routing.config_hash,
+                    module_name="weld_dict_rollout",
+                )
+
             lex_res = self.lexer.tokenize(raw_query)
             target_metal = base_metal.strip() or (
                 lex_res.extracted_metal_hints[0] if lex_res.extracted_metal_hints else ""
@@ -78,67 +97,81 @@ class WeldingQueryEngine:
             else:
                 effective_temp = metal_res.default_impact_temp_c
 
-            rewrite_res = self.alias_graph.rewrite_query(
-                lexer_result=lex_res,
-                base_metal=metal_res,
-                expected_config_hash=expected_config_hash,
-            )
-
-            candidate_specs = [cand.spec for cand in rewrite_res.candidates]
-            gate_res = self.toughness_gate.evaluate(
-                candidate_specs=candidate_specs,
-                base_metal=metal_res,
-                service_temp_c=effective_temp,
-                expected_config_hash=expected_config_hash,
-            )
-
-            passed_map = {item.filler_code: item for item in gate_res.passed}
-            features: list[CandidateFeatureVector] = []
-            for cand in rewrite_res.candidates:
-                passed_item = passed_map.get(cand.code)
-                margin_ratio = passed_item.margin_ratio if passed_item is not None else -0.8
-                features.append(
-                    CandidateFeatureVector(
-                        code=cand.code,
-                        raw_logit=0.0,
-                        lexical_similarity=cand.lexical_similarity,
-                        metallurgical_fit=cand.metallurgical_fit,
-                        toughness_margin_ratio=margin_ratio,
-                    )
+            with self.rollout.bind_routed_version(routing):
+                rewrite_res = self.alias_graph.rewrite_query(
+                    lexer_result=lex_res,
+                    base_metal=metal_res,
+                    expected_config_hash=routing.config_hash,
                 )
 
-            cal_res = self.calibrator.calibrate_candidates(
-                features=features,
-                domain_token_coverage=lex_res.domain_token_coverage,
-                has_base_metal_match=metal_res.matched,
-                override_logits=override_logits,
-            )
+                candidate_specs = [cand.spec for cand in rewrite_res.candidates]
+                gate_res = self.toughness_gate.evaluate(
+                    candidate_specs=candidate_specs,
+                    base_metal=metal_res,
+                    service_temp_c=effective_temp,
+                    expected_config_hash=routing.config_hash,
+                )
 
-            ledger_entry = self.ledger.record_execution(
-                raw_query=raw_query,
-                rewrite_result=rewrite_res,
-                toughness_result=gate_res,
-                calibration_report=cal_res,
-            )
-
-            recommended_codes: list[dict[str, object]] = []
-            if not cal_res.is_ood:
-                for cal_cand in cal_res.candidates:
-                    if cal_cand.code in passed_map:
-                        passed_info = passed_map[cal_cand.code]
-                        recommended_codes.append(
-                            {
-                                "code": cal_cand.code,
-                                "probability": round(cal_cand.probability, 6),
-                                "kv2_joules": round(passed_info.actual_kv2_joules, 2),
-                                "diffusible_hydrogen_ml": round(passed_info.actual_hydrogen_ml, 2),
-                            }
+                passed_map = {item.filler_code: item for item in gate_res.passed}
+                features: list[CandidateFeatureVector] = []
+                for cand in rewrite_res.candidates:
+                    passed_item = passed_map.get(cand.code)
+                    margin_ratio = passed_item.margin_ratio if passed_item is not None else -0.8
+                    features.append(
+                        CandidateFeatureVector(
+                            code=cand.code,
+                            raw_logit=0.0,
+                            lexical_similarity=cand.lexical_similarity,
+                            metallurgical_fit=cand.metallurgical_fit,
+                            toughness_margin_ratio=margin_ratio,
                         )
+                    )
+
+                cal_res = self.calibrator.calibrate_candidates(
+                    features=features,
+                    domain_token_coverage=lex_res.domain_token_coverage,
+                    has_base_metal_match=metal_res.matched,
+                    override_logits=override_logits,
+                )
+
+                recommended_codes: list[dict[str, object]] = []
+                if not cal_res.is_ood:
+                    for cal_cand in cal_res.candidates:
+                        if cal_cand.code in passed_map:
+                            passed_info = passed_map[cal_cand.code]
+                            recommended_codes.append(
+                                {
+                                    "code": cal_cand.code,
+                                    "probability": round(cal_cand.probability, 6),
+                                    "kv2_joules": round(passed_info.actual_kv2_joules, 2),
+                                    "diffusible_hydrogen_ml": round(
+                                        passed_info.actual_hydrogen_ml, 2
+                                    ),
+                                }
+                            )
+                no_available_filler = len(recommended_codes) == 0
+
+                ledger_entry = self.ledger.record_execution(
+                    raw_query=raw_query,
+                    rewrite_result=rewrite_res,
+                    toughness_result=gate_res,
+                    calibration_report=cal_res,
+                    split_group=routing.split_group,
+                    routing_key=routing.routing_key,
+                    no_available_filler=no_available_filler,
+                )
+
+            breaker_eval = None
+            if routing.split_group == "canary":
+                breaker_eval = self.rollout.evaluate_circuit_breaker()
 
             return {
                 "trace_id": ledger_entry.trace_id,
                 "config_hash": rewrite_res.config_hash,
                 "version_tag": rewrite_res.version_tag,
+                "split_group": routing.split_group,
+                "routing": routing.to_dict(),
+                "no_available_filler": no_available_filler,
                 "effective_service_temp_c": effective_temp,
                 "lexer": lex_res.to_dict(),
                 "base_metal": metal_res.to_dict(),
@@ -147,6 +180,7 @@ class WeldingQueryEngine:
                 "calibration": cal_res.to_dict(),
                 "final_recommendations": recommended_codes,
                 "ledger_entry": ledger_entry.to_dict(),
+                "circuit_breaker": breaker_eval.to_dict() if breaker_eval is not None else None,
             }
 
 
@@ -200,6 +234,31 @@ def _make_handler(engine: WeldingQueryEngine) -> type[BaseHTTPRequestHandler]:
                 self._send_json(HTTPStatus.OK, {"routes": list(ROUTE_CATALOG)})
                 return
 
+            if path == "/api/v1/welding/rollout/state":
+                state = engine.rollout.active_state
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "state": state.to_dict(),
+                        "registered_versions": {
+                            "filler_alias_graph": list(engine.alias_graph.registered_versions()),
+                            "toughness_floor_gate": list(engine.toughness_gate.registered_versions()),
+                        },
+                    },
+                )
+                return
+
+            if path == "/api/v1/welding/rollout/metrics":
+                metrics = engine.rollout.version_group_metrics()
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "thresholds": engine.rollout.circuit_breaker_config,
+                        "metrics": [m.to_dict() for m in metrics],
+                    },
+                )
+                return
+
             if path == "/api/v1/welding/ledger/summary":
                 summary = engine.ledger.get_summary()
                 self._send_json(HTTPStatus.OK, summary.to_dict())
@@ -229,6 +288,7 @@ def _make_handler(engine: WeldingQueryEngine) -> type[BaseHTTPRequestHandler]:
                         service_temp_c=service_temp,
                         expected_config_hash=body.get("expected_config_hash"),
                         override_logits=body.get("override_logits"),
+                        routing_key=body.get("routing_key"),
                     )
                     self._send_json(HTTPStatus.OK, result)
                     return
@@ -252,6 +312,15 @@ def _make_handler(engine: WeldingQueryEngine) -> type[BaseHTTPRequestHandler]:
                         expected_revision=expected_rev,
                         operator=str(body.get("operator", "api_operator")),
                         reason=str(body.get("reason", "http canary revert")),
+                    )
+                    self._send_json(HTTPStatus.OK, transition.to_dict())
+                    return
+
+                if path == "/api/v1/welding/canary/break":
+                    expected_rev = int(body.get("expected_revision", engine.rollout.active_state.revision))
+                    transition = engine.rollout.trip_circuit_breaker(
+                        expected_revision=expected_rev,
+                        reason=str(body.get("reason", "manual circuit break")),
                     )
                     self._send_json(HTTPStatus.OK, transition.to_dict())
                     return

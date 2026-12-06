@@ -70,6 +70,22 @@ def compute_config_hash(payload: dict[str, Any]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
 
 
+# Routing-only knobs describe traffic allocation rather than dictionary
+# content, so they must never change the hash that identifies a dictionary.
+DICTIONARY_ROUTING_ONLY_KEYS = frozenset({"canary_percent"})
+
+
+def compute_dictionary_config_hash(payload: dict[str, Any]) -> str:
+    """Compute the content-only dictionary hash, excluding routing-only fields.
+
+    Keeping routing knobs (e.g. ``canary_percent``) out of the hash means the
+    same dictionary keeps one stable fingerprint across different split
+    percentages, while M3/M4/M7 and M6 all derive the identical baseline hash.
+    """
+    content = {k: v for k, v in payload.items() if k not in DICTIONARY_ROUTING_ONLY_KEYS}
+    return compute_config_hash(content)
+
+
 def write_json_atomic(target_path: str | Path, payload: Any) -> Path:
     """Atomically write JSON via same-directory tempfile + fsync + os.replace."""
     dest = Path(target_path)
@@ -148,7 +164,11 @@ class WeldSqliteStore:
                     canary_percent INTEGER NOT NULL,
                     status TEXT NOT NULL,
                     policy_json TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    baseline_json TEXT,
+                    canary_json TEXT,
+                    routing_salt TEXT,
+                    circuit_breaker_json TEXT
                 );
 
                 CREATE TABLE IF NOT EXISTS dict_rollout_revisions (
@@ -181,6 +201,9 @@ class WeldSqliteStore:
                     service_temp_c INTEGER NOT NULL,
                     config_hash TEXT NOT NULL,
                     version_tag TEXT NOT NULL,
+                    split_group TEXT NOT NULL DEFAULT 'baseline',
+                    routing_key TEXT NOT NULL DEFAULT '',
+                    no_available_filler INTEGER NOT NULL DEFAULT 0,
                     selected_codes_json TEXT NOT NULL,
                     blocked_tickets_count INTEGER NOT NULL,
                     ood_rejected INTEGER NOT NULL,
@@ -190,8 +213,36 @@ class WeldSqliteStore:
                 );
                 """
             )
+            self._migrate_ledger_columns(conn)
         finally:
             conn.close()
+
+    def _migrate_ledger_columns(self, conn: sqlite3.Connection) -> None:
+        """Add split-routing columns to databases created before dual-version rollout."""
+        existing = {row["name"] for row in conn.execute("PRAGMA table_info(audit_ledger_entries)")}
+        additions = (
+            ("split_group", "TEXT NOT NULL DEFAULT 'baseline'"),
+            ("routing_key", "TEXT NOT NULL DEFAULT ''"),
+            ("no_available_filler", "INTEGER NOT NULL DEFAULT 0"),
+        )
+        for column_name, column_ddl in additions:
+            if column_name not in existing:
+                conn.execute(
+                    f"ALTER TABLE audit_ledger_entries ADD COLUMN {column_name} {column_ddl}"
+                )
+
+        state_cols = {row["name"] for row in conn.execute("PRAGMA table_info(dict_active_state)")}
+        state_additions = (
+            ("baseline_json", "TEXT"),
+            ("canary_json", "TEXT"),
+            ("routing_salt", "TEXT"),
+            ("circuit_breaker_json", "TEXT"),
+        )
+        for column_name, column_ddl in state_additions:
+            if column_name not in state_cols:
+                conn.execute(
+                    f"ALTER TABLE dict_active_state ADD COLUMN {column_name} {column_ddl}"
+                )
 
     def read_journal_mode(self) -> str:
         """Return active SQLite journal_mode pragma string."""

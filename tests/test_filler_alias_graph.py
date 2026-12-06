@@ -38,30 +38,50 @@ class TestFillerAliasGraph(unittest.TestCase):
         self.assertTrue(bool(blocked_targets & {"J422", "E4303"}))
 
     def test_config_hash_invalidation_evicts_cache_and_rejects_stale(self) -> None:
-        """invalidate_on_config_change clears cache and rejects stale config_hash."""
+        """Version registries retain per-version caches; stale hash binding is rejected."""
         first = self.graph.rewrite_text_direct("极地7018 焊条", "Q355D")
         self.assertFalse(first.cache_hit)
+        baseline_hash = first.config_hash
         second = self.graph.rewrite_text_direct("极地7018 焊条", "Q355D")
         self.assertTrue(second.cache_hit)
-        old_hash = first.config_hash
 
-        inv_report = self.graph.invalidate_on_config_change(
-            new_config_hash="deadbeefcafebabe",
+        canary_hash = "deadbeefcafebabe"
+        register_report = self.graph.register_version(
+            config_hash=canary_hash,
             version_tag="dict-v2026.12.05-arctic",
             extra_aliases=[("极地7018", "E7018-1")],
         )
-        self.assertGreaterEqual(inv_report["evicted_entries"], 1)
-        self.assertEqual(self.graph.cache_size, 0)
-        self.assertEqual(self.graph.active_config_hash, "deadbeefcafebabe")
+        self.assertIn(canary_hash, register_report["registered_versions"])
+        # Baseline default binding and its cache stay intact while canary is registered.
+        self.assertEqual(self.graph.active_config_hash, baseline_hash)
+        self.assertGreaterEqual(self.graph.cache_size, 1)
+
+        inv_report = self.graph.invalidate_on_config_change(
+            new_config_hash=canary_hash,
+            version_tag="dict-v2026.12.05-arctic",
+            extra_aliases=[("极地7018", "E7018-1")],
+        )
+        self.assertEqual(inv_report["old_config_hash"], baseline_hash)
+        self.assertEqual(self.graph.active_config_hash, canary_hash)
 
         with self.assertRaises(ConfigHashMismatchError):
-            self.graph.rewrite_text_direct("极地7018 焊条", "Q355D", expected_config_hash=old_hash)
+            self.graph.rewrite_text_direct("极地7018 焊条", "Q355D", expected_config_hash=baseline_hash)
 
         fresh = self.graph.rewrite_text_direct(
-            "极地7018 焊条", "Q355D", expected_config_hash="deadbeefcafebabe"
+            "极地7018 焊条", "Q355D", expected_config_hash=canary_hash
         )
         self.assertFalse(fresh.cache_hit)
         self.assertIn("E7018-1", [c.code for c in fresh.candidates])
+
+        # Recompiling an existing version through invalidation evicts that version's cache.
+        self.assertGreaterEqual(self.graph.cache_size, 1)
+        re_inv = self.graph.invalidate_on_config_change(
+            new_config_hash=canary_hash,
+            version_tag="dict-v2026.12.05-arctic",
+            extra_aliases=[("极地7018", "E7018-1")],
+        )
+        self.assertGreaterEqual(re_inv["evicted_entries"], 1)
+        self.assertEqual(self.graph.cache_size, 0)
 
     def test_wire_cycle_er50_6_and_er70s_6_terminates(self) -> None:
         """Cyclic solid wire aliases ER50-6 <-> ER70S-6 terminate cleanly."""

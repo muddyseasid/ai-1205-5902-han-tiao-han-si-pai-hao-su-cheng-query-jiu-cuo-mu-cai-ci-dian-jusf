@@ -21,6 +21,9 @@ class AuditLedgerEntry:
     ood_rejected: bool
     free_energy: float
     created_at: str
+    split_group: str = "baseline"
+    routing_key: str = ""
+    no_available_filler: bool = False
 
     def to_dict(self) -> dict[str, object]:
         """Serialize audit ledger entry into JSON-compatible dictionary."""
@@ -31,12 +34,42 @@ class AuditLedgerEntry:
             "service_temp_c": self.service_temp_c,
             "config_hash": self.config_hash,
             "version_tag": self.version_tag,
+            "split_group": self.split_group,
+            "routing_key": self.routing_key,
+            "no_available_filler": self.no_available_filler,
             "selected_codes": list(self.selected_codes),
             "blocked_tickets_count": self.blocked_tickets_count,
             "downgrade_blocks_count": self.downgrade_blocks_count,
             "ood_rejected": self.ood_rejected,
             "free_energy": round(self.free_energy, 6),
             "created_at": self.created_at,
+        }
+
+
+@dataclass(frozen=True)
+class VersionGroupMetrics:
+    """Block/no-available ratios for one (dictionary version, split group) pair."""
+
+    version_tag: str
+    config_hash: str
+    split_group: str
+    total_queries: int
+    blocked_query_count: int
+    no_available_count: int
+    block_rate: float
+    no_available_rate: float
+
+    def to_dict(self) -> dict[str, object]:
+        """Serialize version-group metrics into a JSON-compatible dictionary."""
+        return {
+            "version_tag": self.version_tag,
+            "config_hash": self.config_hash,
+            "split_group": self.split_group,
+            "total_queries": self.total_queries,
+            "blocked_query_count": self.blocked_query_count,
+            "no_available_count": self.no_available_count,
+            "block_rate": round(self.block_rate, 6),
+            "no_available_rate": round(self.no_available_rate, 6),
         }
 
 

@@ -107,11 +107,17 @@ def run_normalize(
     query: str,
     metal: str = "",
     temp_c: int | None = None,
+    routing_key: str = "",
     db_path: str | Path | None = None,
 ) -> dict[str, object]:
     """Normalize a single welding query and return full JSON decision payload."""
     engine = WeldingQueryEngine(db_path=db_path)
-    return engine.process_query(raw_query=query, base_metal=metal, service_temp_c=temp_c)
+    return engine.process_query(
+        raw_query=query,
+        base_metal=metal,
+        service_temp_c=temp_c,
+        routing_key=routing_key or None,
+    )
 
 
 def run_rollout(
@@ -121,7 +127,7 @@ def run_rollout(
     expected_revision: int | None = None,
     db_path: str | Path | None = None,
 ) -> dict[str, object]:
-    """Inspect, publish, or revert canary dictionary rollout via SQLite WAL lock."""
+    """Inspect, publish, revert, break, or read metrics for the dual-version rollout."""
     engine = WeldingQueryEngine(db_path=db_path)
     current_rev = engine.rollout.active_state.revision
     target_rev = current_rev if expected_revision is None else expected_revision
@@ -130,6 +136,10 @@ def run_rollout(
         return {
             "action": "status",
             "state": engine.rollout.active_state.to_dict(),
+            "registered_versions": {
+                "filler_alias_graph": list(engine.alias_graph.registered_versions()),
+                "toughness_floor_gate": list(engine.toughness_gate.registered_versions()),
+            },
             "history_count": len(engine.rollout.history()),
         }
     if action == "publish":
@@ -146,6 +156,17 @@ def run_rollout(
             operator="cli_operator",
             reason="cli canary revert",
         ).to_dict()
+    if action == "break":
+        return engine.rollout.trip_circuit_breaker(
+            expected_revision=target_rev,
+            reason="cli manual circuit break",
+        ).to_dict()
+    if action == "metrics":
+        return {
+            "action": "metrics",
+            "thresholds": engine.rollout.circuit_breaker_config,
+            "metrics": [m.to_dict() for m in engine.rollout.version_group_metrics()],
+        }
     raise ValueError(f"Unsupported rollout action: {action}")
 
 
@@ -165,9 +186,18 @@ def build_parser() -> argparse.ArgumentParser:
     norm_p.add_argument("--query", required=True, help="Raw welder query text")
     norm_p.add_argument("--metal", default="", help="Optional base metal steel grade")
     norm_p.add_argument("--temp", type=int, default=None, help="Optional service temperature (C)")
+    norm_p.add_argument(
+        "--routing-key",
+        default="",
+        help="Stable identity (welder/device/session) pinning the query to one dictionary version",
+    )
 
     roll_p = sub.add_parser("rollout", help="Manage canary dictionary rollout revisions")
-    roll_p.add_argument("--action", choices=["status", "publish", "revert"], default="status")
+    roll_p.add_argument(
+        "--action",
+        choices=["status", "publish", "revert", "break", "metrics"],
+        default="status",
+    )
     roll_p.add_argument("--version", default="dict-v2026.12.05-arctic")
     roll_p.add_argument("--canary-pct", type=int, default=25)
     roll_p.add_argument("--expected-revision", type=int, default=None)
@@ -191,6 +221,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 query=args.query,
                 metal=args.metal,
                 temp_c=args.temp,
+                routing_key=args.routing_key,
                 db_path=args.db_path,
             )
         )

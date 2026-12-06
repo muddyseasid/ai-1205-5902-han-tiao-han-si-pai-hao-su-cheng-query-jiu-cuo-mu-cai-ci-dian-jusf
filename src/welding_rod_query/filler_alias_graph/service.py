@@ -2,10 +2,17 @@
 
 from __future__ import annotations
 
-from typing import Any, Iterable
+import threading
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Any, Iterable, Iterator
 
 from welding_rod_query.base_metal_norm import BaseMetalNormService, NormalizedBaseMetal
-from welding_rod_query.core import ConfigHashMismatchError, compute_config_hash, load_project_json
+from welding_rod_query.core import (
+    ConfigHashMismatchError,
+    compute_dictionary_config_hash,
+    load_project_json,
+)
 from welding_rod_query.electrode_code_lexer import ElectrodeLexerService, LexerResult
 
 from .alias_rewriter import DirectedAliasEdge, condense_cycles_to_dag, constrained_beam_search
@@ -17,8 +24,25 @@ from .contracts import (
 )
 
 
+@dataclass
+class _VersionBundle:
+    """Compiled alias DAG and rewrite cache for one dictionary config_hash."""
+
+    version_tag: str
+    extra_edges: list[DirectedAliasEdge]
+    dag_adj: dict[str, list[DirectedAliasEdge]]
+    node_to_anchor: dict[str, str]
+    broken_cycles: list[BrokenCycleRecord]
+    query_cache: dict[tuple[str, tuple[str, ...], str, bool], RewriteGraphResult]
+
+
 class FillerAliasGraphService:
-    """Manages cycle-free alias graph rewriting and config_hash cache invalidation."""
+    """Manages cycle-free alias graph rewriting with concurrent version registries.
+
+    Multiple dictionary versions coexist; each query is bound to exactly one
+    ``config_hash`` for its whole rewrite, so baseline and canary traffic never
+    share a compiled DAG or rewrite cache.
+    """
 
     def __init__(
         self,
@@ -43,17 +67,19 @@ class FillerAliasGraphService:
         self._load_catalog(catalog)
 
         baseline_policy = dict(policies.get("baseline_policy", {}))
-        self._version_tag = initial_version_tag or str(
+        baseline_tag = initial_version_tag or str(
             baseline_policy.get("version_tag", defaults.get("active_version", "base"))
         )
-        self._active_config_hash = initial_config_hash or compute_config_hash(baseline_policy)
-        self._extra_edges: list[DirectedAliasEdge] = []
+        baseline_hash = initial_config_hash or compute_dictionary_config_hash(baseline_policy)
 
-        self._dag_adj: dict[str, list[DirectedAliasEdge]] = {}
-        self._node_to_anchor: dict[str, str] = {}
-        self._broken_cycles: list[BrokenCycleRecord] = []
-        self._query_cache: dict[tuple[str, tuple[str, ...], str, bool], RewriteGraphResult] = {}
-        self._rebuild_condensed_graph()
+        self._registry: dict[str, _VersionBundle] = {}
+        self._default_config_hash = baseline_hash
+        self._local = threading.local()
+        self._register_bundle(
+            config_hash=baseline_hash,
+            version_tag=baseline_tag,
+            extra_aliases=baseline_policy.get("extra_aliases", []),
+        )
 
     def _load_catalog(self, catalog: dict[str, Any]) -> None:
         for entry in catalog.get("filler_metals", []):
@@ -85,28 +111,95 @@ class FillerAliasGraphService:
                 DirectedAliasEdge(source=str(src), target=str(dst), weight=float(weight), relation=str(rel))
             )
 
-    def _rebuild_condensed_graph(self) -> None:
-        all_edges = self._base_edges + self._extra_edges
+    def _build_bundle(
+        self,
+        version_tag: str,
+        extra_aliases: Iterable[Any],
+    ) -> _VersionBundle:
+        extra_edges = [
+            DirectedAliasEdge(source=str(pair[0]), target=str(pair[1]), weight=0.97, relation="canary_alias")
+            for pair in extra_aliases
+            if len(pair) == 2
+        ]
+        all_edges = self._base_edges + extra_edges
         dag_adj, node_to_anchor, broken = condense_cycles_to_dag(all_edges, self._alias_to_spec)
-        self._dag_adj = dag_adj
-        self._node_to_anchor = node_to_anchor
-        self._broken_cycles = broken
-        self._query_cache.clear()
+        return _VersionBundle(
+            version_tag=version_tag,
+            extra_edges=extra_edges,
+            dag_adj=dag_adj,
+            node_to_anchor=node_to_anchor,
+            broken_cycles=broken,
+            query_cache={},
+        )
+
+    def _register_bundle(
+        self,
+        config_hash: str,
+        version_tag: str,
+        extra_aliases: Iterable[Any],
+    ) -> _VersionBundle:
+        bundle = self._build_bundle(version_tag, extra_aliases)
+        self._registry[config_hash] = bundle
+        return bundle
+
+    def _binding_stack(self) -> list[str]:
+        stack = getattr(self._local, "bound_hashes", None)
+        if stack is None:
+            stack = []
+            self._local.bound_hashes = stack
+        return stack
+
+    def _current_hash(self) -> str:
+        stack = self._binding_stack()
+        if stack:
+            return stack[-1]
+        return self._default_config_hash
+
+    def _current_bundle(self) -> tuple[str, _VersionBundle]:
+        config_hash = self._current_hash()
+        bundle = self._registry.get(config_hash)
+        if bundle is None:
+            raise ConfigHashMismatchError(
+                expected_hash=config_hash,
+                actual_hash=self._default_config_hash,
+                module_name="filler_alias_graph",
+            )
+        return config_hash, bundle
+
+    @contextmanager
+    def bind_version(self, config_hash: str) -> Iterator[None]:
+        """Bind all rewrite work inside the context to one dictionary version."""
+        if config_hash not in self._registry:
+            raise ConfigHashMismatchError(
+                expected_hash=config_hash,
+                actual_hash=self._default_config_hash,
+                module_name="filler_alias_graph",
+            )
+        stack = self._binding_stack()
+        stack.append(config_hash)
+        try:
+            yield
+        finally:
+            stack.pop()
+
+    def registered_versions(self) -> tuple[str, ...]:
+        """Return config_hashes of all dictionary versions currently available."""
+        return tuple(sorted(self._registry))
 
     @property
     def active_config_hash(self) -> str:
-        """Return currently bound dictionary config_hash."""
-        return self._active_config_hash
+        """Return currently bound dictionary config_hash (thread-aware)."""
+        return self._current_hash()
 
     @property
     def version_tag(self) -> str:
-        """Return currently active dictionary version tag."""
-        return self._version_tag
+        """Return currently bound dictionary version tag."""
+        return self._current_bundle()[1].version_tag
 
     @property
     def cache_size(self) -> int:
-        """Return number of cached rewrite graph responses."""
-        return len(self._query_cache)
+        """Return number of cached rewrite graph responses for the bound version."""
+        return len(self._current_bundle()[1].query_cache)
 
     def list_specs(self) -> list[FillerMetalSpec]:
         """Return all registered standard filler metal specs."""
@@ -118,16 +211,16 @@ class FillerAliasGraphService:
         version_tag: str,
         extra_aliases: Iterable[tuple[str, str]] | None = None,
     ) -> dict[str, object]:
-        """Invalidate rewrite cache and recompile alias DAG for new config_hash."""
-        old_hash = self._active_config_hash
-        evicted = len(self._query_cache)
-        self._active_config_hash = new_config_hash
-        self._version_tag = version_tag
-        self._extra_edges = [
-            DirectedAliasEdge(source=str(s), target=str(t), weight=0.97, relation="canary_alias")
-            for s, t in (extra_aliases or ())
-        ]
-        self._rebuild_condensed_graph()
+        """Recompile the DAG for new config_hash, evict its cache, and pin it as default."""
+        old_hash = self._default_config_hash
+        existing = self._registry.get(new_config_hash)
+        evicted = len(existing.query_cache) if existing is not None else 0
+        self._register_bundle(
+            config_hash=new_config_hash,
+            version_tag=version_tag,
+            extra_aliases=extra_aliases or (),
+        )
+        self._default_config_hash = new_config_hash
         return {
             "module": "filler_alias_graph",
             "old_config_hash": old_hash,
@@ -136,17 +229,39 @@ class FillerAliasGraphService:
             "evicted_entries": evicted,
         }
 
+    def register_version(
+        self,
+        config_hash: str,
+        version_tag: str,
+        extra_aliases: Iterable[tuple[str, str]] | None = None,
+    ) -> dict[str, object]:
+        """Compile and retain a dictionary version without disturbing the default binding."""
+        already_present = config_hash in self._registry
+        self._register_bundle(
+            config_hash=config_hash,
+            version_tag=version_tag,
+            extra_aliases=extra_aliases or (),
+        )
+        return {
+            "module": "filler_alias_graph",
+            "config_hash": config_hash,
+            "version_tag": version_tag,
+            "replaced_existing": already_present,
+            "registered_versions": list(self.registered_versions()),
+        }
+
     def rewrite_query(
         self,
         lexer_result: LexerResult,
         base_metal: NormalizedBaseMetal,
         expected_config_hash: str | None = None,
     ) -> RewriteGraphResult:
-        """Expand filler hints across cycle-free DAG using safety-constrained beam search."""
-        if expected_config_hash is not None and expected_config_hash != self._active_config_hash:
+        """Expand filler hints across the bound version's cycle-free DAG."""
+        config_hash, bundle = self._current_bundle()
+        if expected_config_hash is not None and expected_config_hash != config_hash:
             raise ConfigHashMismatchError(
                 expected_hash=expected_config_hash,
-                actual_hash=self._active_config_hash,
+                actual_hash=config_hash,
                 module_name="filler_alias_graph",
             )
 
@@ -162,12 +277,12 @@ class FillerAliasGraphService:
         )
 
         cache_key = (
-            self._active_config_hash,
+            config_hash,
             tuple(seeds),
             base_metal.canonical_grade,
             bool(require_low_hydrogen),
         )
-        cached = self._query_cache.get(cache_key)
+        cached = bundle.query_cache.get(cache_key)
         if cached is not None:
             return RewriteGraphResult(
                 config_hash=cached.config_hash,
@@ -182,8 +297,8 @@ class FillerAliasGraphService:
 
         best_paths, blocked = constrained_beam_search(
             seeds=seeds,
-            dag_adj=self._dag_adj,
-            node_to_anchor=self._node_to_anchor,
+            dag_adj=bundle.dag_adj,
+            node_to_anchor=bundle.node_to_anchor,
             alias_to_spec=self._alias_to_spec,
             beam_width=self.beam_width,
             max_hops=self.max_hops,
@@ -223,16 +338,16 @@ class FillerAliasGraphService:
 
         candidates.sort(key=lambda c: (-c.path_score, -c.metallurgical_fit, c.code))
         result = RewriteGraphResult(
-            config_hash=self._active_config_hash,
-            version_tag=self._version_tag,
+            config_hash=config_hash,
+            version_tag=bundle.version_tag,
             seed_terms=tuple(seeds),
             canonical_metal=base_metal.canonical_grade,
-            scc_cycles_broken=tuple(self._broken_cycles),
+            scc_cycles_broken=tuple(bundle.broken_cycles),
             blocked_downgrades=tuple(blocked),
             candidates=tuple(candidates),
             cache_hit=False,
         )
-        self._query_cache[cache_key] = result
+        bundle.query_cache[cache_key] = result
         return result
 
     def rewrite_text_direct(

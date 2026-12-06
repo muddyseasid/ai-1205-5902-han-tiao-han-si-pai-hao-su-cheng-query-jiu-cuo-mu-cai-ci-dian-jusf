@@ -8,11 +8,11 @@
 
 - `electrode_code_lexer` (M1)：AWS/GB 焊条焊丝牌号及车间俗称切词，支持全角字符、Emoji 与零宽字符下的 UTF-8 字节级 Offset 还原。
 - `base_metal_norm` (M2)：基于并查集（Union-Find）的 Q355B / Q460D / S355J2 等国内外母材别名等价类合并与代表元顺序无关归一。
-- `filler_alias_graph` (M3)：Tarjan SCC 消除焊材俗称互引环、受限束搜索阻断低氢向酸性焊条错代，并绑定灰度词典 `config_hash`。
-- `toughness_floor_gate` (M4)：`-40℃ KV2` 低温冲击功下限与扩散氢 `[H]` 上限门禁校验，输出结构化低冲击韧性阻断单，随灰度版本更新刷新阈值。
+- `filler_alias_graph` (M3)：Tarjan SCC 消除焊材俗称互引环、受限束搜索阻断低氢向酸性焊条错代，按词典 `config_hash` 维护并存的多版本改写 DAG，单条查询绑定唯一版本。
+- `toughness_floor_gate` (M4)：`-40℃ KV2` 低温冲击功下限与扩散氢 `[H]` 上限门禁校验，输出结构化低冲击韧性阻断单，按版本注册表随灰度并存刷新阈值。
 - `arc_spec_calibrator` (M5)：最大平移稳定 LogSumExp / Softmax（`±500` logits 相对 `Decimal` 误差 `< 1e-6`）与 Helmholtz 自由能 OOD 拒识。
-- `weld_dict_rollout` (M6)：基于 SQLite WAL `BEGIN IMMEDIATE` 乐观锁的词典灰度发布、回退与熔断，并向 M3/M4/M7 广播 `config_hash` 失效。
-- `weld_audit_ledger` (M7)：全链路改写追踪落账、汇总缓存失效与原子 JSON 快照导出（`tempfile` + `os.replace`）。
+- `weld_dict_rollout` (M6)：新旧词典按设定比例同时在线服务的稳定哈希分流（刷新不换版、0% 灰度零流量），SQLite WAL `BEGIN IMMEDIATE` 乐观锁发布/回退，按版本与分流组比率熔断并一次性切回基线。
+- `weld_audit_ledger` (M7)：全链路改写追踪落账（带 `split_group`/`routing_key`/`no_available_filler`），按「版本 × 分流组」统计阻断率与查无可用焊材比例，汇总缓存失效与原子 JSON 快照导出（`tempfile` + `os.replace`）。
 
 ## 快速验证
 
@@ -44,7 +44,10 @@ curl -s http://127.0.0.1:18702/healthz
 
 - `GET /healthz`：服务健康检查与当前激活 `revision` / `config_hash` / `journal_mode`。
 - `GET /routes`：查询可用接口路由列表。
-- `POST /api/v1/welding/query`：执行切词、母材归一、图改写、冲击韧性门禁、校准拒识与审计落账。
-- `POST /api/v1/welding/canary/publish`：带 `expected_revision` 乐观锁发布灰度词典版本。
-- `POST /api/v1/welding/canary/revert`：带 `expected_revision` 乐观锁回退至基线词典版本。
+- `POST /api/v1/welding/query`：按稳定哈希分流后，在同一词典版本内执行切词、母材归一、图改写、冲击韧性门禁、校准拒识与审计落账，返回 `split_group`/`routing`/`no_available_filler`/`circuit_breaker`。
+- `POST /api/v1/welding/canary/publish`：带 `expected_revision` 乐观锁发布灰度词典；基线与灰度并存，`canary_percent=0` 时新词典零流量。
+- `POST /api/v1/welding/canary/revert`：带 `expected_revision` 乐观锁移除灰度并回退至基线词典版本。
+- `POST /api/v1/welding/canary/break`：手动熔断，后续查询一次性切回基线。
+- `GET /api/v1/welding/rollout/state`：查看双版本并存状态、分桶盐值与熔断阈值。
+- `GET /api/v1/welding/rollout/metrics`：按「版本 × 分流组」获取阻断率与查无可用焊材比例。
 - `GET /api/v1/welding/ledger/summary`：获取审计汇总缓存结果。

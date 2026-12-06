@@ -10,15 +10,16 @@ from welding_rod_query.arc_spec_calibrator import CalibrationReport
 from welding_rod_query.core import (
     ConfigHashMismatchError,
     WeldSqliteStore,
-    compute_config_hash,
+    compute_dictionary_config_hash,
     load_project_json,
 )
 from welding_rod_query.filler_alias_graph import RewriteGraphResult
 from welding_rod_query.toughness_floor_gate import ToughnessGateResult
 
-from .contracts import AuditLedgerEntry, LedgerSummarySnapshot
+from .contracts import AuditLedgerEntry, LedgerSummarySnapshot, VersionGroupMetrics
 from .ledger_writer import (
     build_summary_snapshot,
+    build_version_group_metrics,
     export_ledger_atomic_json,
     generate_trace_id,
     insert_ledger_entry,
@@ -39,7 +40,7 @@ class WeldAuditLedgerService:
         policies: dict[str, Any] = load_project_json("configs/welding_policies.json")
         baseline = dict(policies.get("baseline_policy", {}))
         self._version_tag = initial_version_tag or str(baseline.get("version_tag", "base"))
-        self._active_config_hash = initial_config_hash or compute_config_hash(baseline)
+        self._active_config_hash = initial_config_hash or compute_dictionary_config_hash(baseline)
         self._cached_summary: LedgerSummarySnapshot | None = None
 
     @property
@@ -77,8 +78,11 @@ class WeldAuditLedgerService:
         rewrite_result: RewriteGraphResult,
         toughness_result: ToughnessGateResult,
         calibration_report: CalibrationReport,
+        split_group: str = "baseline",
+        routing_key: str = "",
+        no_available_filler: bool | None = None,
     ) -> AuditLedgerEntry:
-        """Persist query decision trace and invalidate cached summary."""
+        """Persist query decision trace with its split group and invalidate cached summary."""
         if calibration_report.is_ood:
             selected: tuple[str, ...] = ()
         else:
@@ -87,6 +91,9 @@ class WeldAuditLedgerService:
                 c.code for c in calibration_report.candidates if c.code in passed_codes
             )
 
+        if no_available_filler is None:
+            no_available_filler = len(selected) == 0
+
         entry = AuditLedgerEntry(
             trace_id=generate_trace_id(),
             raw_query=raw_query,
@@ -94,6 +101,9 @@ class WeldAuditLedgerService:
             service_temp_c=toughness_result.service_temp_c,
             config_hash=rewrite_result.config_hash,
             version_tag=rewrite_result.version_tag,
+            split_group=split_group,
+            routing_key=routing_key,
+            no_available_filler=bool(no_available_filler),
             selected_codes=selected,
             blocked_tickets_count=len(toughness_result.blocked_tickets),
             downgrade_blocks_count=len(rewrite_result.blocked_downgrades),
@@ -135,6 +145,10 @@ class WeldAuditLedgerService:
         )
         self._cached_summary = fresh
         return fresh
+
+    def get_version_group_metrics(self) -> list[VersionGroupMetrics]:
+        """Return block/no-available ratios grouped by version_tag and split_group."""
+        return build_version_group_metrics(self.store)
 
     def list_recent_entries(self, limit: int = 50) -> list[AuditLedgerEntry]:
         """Fetch recent audit entries from SQLite WAL store."""

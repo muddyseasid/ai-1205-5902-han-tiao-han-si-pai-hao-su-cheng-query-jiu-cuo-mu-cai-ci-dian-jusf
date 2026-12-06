@@ -39,5 +39,14 @@
         ["耐寒507", "J507RH"]
       ]
     }
+  },
+  "split_routing": {
+    "salt": "weld-dict-split-2026",
+    "fallback_bucket_space": 10000
+  },
+  "circuit_breaker": {
+    "max_block_rate": 0.4,
+    "max_no_available_rate": 0.3,
+    "min_canary_samples": 5
   }
 }
